@@ -72,6 +72,25 @@ async function checkDatabaseHealth() {
     return { status: 'not_configured' };
   }
 
+  const pool = db.client && db.client.pool;
+  if (pool) {
+    const used = typeof pool.numUsed === 'function' ? pool.numUsed() : 0;
+    const pending = typeof pool.numPendingAcquires === 'function' ? pool.numPendingAcquires() : 0;
+    const max = pool.max || 10;
+
+    if (used >= max || pending > 0) {
+      const start = Date.now();
+      try {
+        await db.raw('SELECT 1');
+        const latency = Date.now() - start;
+        return { status: 'saturated', latency, error: 'Database connection pool exhausted' };
+      } catch (_error) {
+        const latency = Date.now() - start;
+        return { status: 'unhealthy', latency, error: 'Database unreachable' };
+      }
+    }
+  }
+
   const start = Date.now();
   try {
     await db.raw('SELECT 1');

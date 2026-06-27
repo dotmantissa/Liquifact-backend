@@ -89,6 +89,7 @@ describe('Readiness probe (/readyz)', () => {
   beforeEach(() => {
     process.env.SOROBAN_RPC_URL = 'http://localhost:8000';
     process.env.DATABASE_URL = 'postgres://user:pass@localhost:5432/test';
+    mockStorageProbe.mockResolvedValue({ status: 'healthy' });
     registry.registerMetric(readinessGauge);
   });
 
@@ -210,6 +211,37 @@ describe('Readiness probe (/readyz)', () => {
 
       const metric = await readinessGauge.get();
       expect(metric.values[0].value).toBe(0);
+    });
+
+    it('should return 503 when DB connection pool is exhausted', async () => {
+      db.client = db.client || {};
+      const originalPool = db.client.pool;
+      db.client.pool = {
+        max: 10,
+        numUsed: jest.fn().mockReturnValue(10),
+        numFree: jest.fn().mockReturnValue(0),
+        numPendingAcquires: jest.fn().mockReturnValue(1),
+      };
+
+      db.raw.mockResolvedValue([{ '1': 1 }]);
+      global.fetch = jest.fn(() =>
+        Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve({ result: 'ok' }),
+        })
+      );
+
+      const res = await request(app).get('/readyz');
+      expect(res.status).toBe(503);
+      expect(res.body.ready).toBe(false);
+      expect(res.body.checks.database.status).toBe('saturated');
+      expect(res.body.checks.database.error).toBe('Database connection pool exhausted');
+
+      const metric = await readinessGauge.get();
+      expect(metric.values[0].value).toBe(0);
+
+      db.client.pool = originalPool;
     });
 
     describe('S3 storage readiness (issue #452)', () => {

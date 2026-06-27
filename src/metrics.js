@@ -35,6 +35,7 @@ let client;
 try {
   client = require('prom-client');
 } catch (_e) {
+  console.error('Failed to load prom-client:', _e);
   // Fallback shim for environments without prom-client (tests).
   //
   // The shims maintain the same observable surface as real prom-client so
@@ -105,11 +106,22 @@ const registeredJobQueues = new Set();
 const registeredWorkers = new Set();
 let refreshTimer = null;
 
-/** Shared registry — exported so tests can reset it between runs. */
-const registry = new client.Registry();
+/**
+ * Registers a job queue for background metric scraping.
+ * @param {Object} queue - Queue to register.
+ * @returns {void}
+ */
+function registerJobQueue(queue) {
+  registeredJobQueues.add(queue);
+}
 
-if (typeof client.collectDefaultMetrics === 'function') {
-  client.collectDefaultMetrics({ register: registry });
+/**
+ * Registers a background worker for metric scraping.
+ * @param {Object} worker - Worker to register.
+ * @returns {void}
+ */
+function registerWorker(worker) {
+  registeredWorkers.add(worker);
 }
 
 const queueDepthGauge = new client.Gauge({
@@ -171,6 +183,14 @@ const WEBHOOK_REPLAY_OUTCOME_ENUM = Object.freeze([
   'not_found',
   'already_resolved',
 ]);
+
+/**
+ * Refreshes all registered job queues and workers metrics.
+ * @returns {void}
+ */
+function refreshMetrics() {
+  let queueLength = 0;
+  let retryQueueLength = 0;
 
   for (const queue of registeredJobQueues) {
     try {
@@ -270,6 +290,28 @@ function normalizeJobType(raw) {
   return JOB_TYPE_ENUM.includes(str) ? str : 'unknown';
 }
 
+/**
+ * Normalizes a raw SMTP/delivery error string to one of the bounded REMINDER_REASON_ENUM values.
+ * Parses common error patterns to prevent cardinality explosion in Prometheus.
+ *
+ * @param {Error|string|*} raw - The raw error thrown during email delivery.
+ * @returns {string} One of REMINDER_REASON_ENUM ('smtp_timeout', 'smtp_reject', 'template_error', 'unknown').
+ */
+function normalizeReminderReason(raw) {
+  if (!raw) { return 'unknown'; }
+  const msg = (raw instanceof Error ? raw.message : String(raw)).toLowerCase();
+  if (msg.includes('timeout') || msg.includes('etimedout')) {
+    return 'smtp_timeout';
+  }
+  if (msg.includes('reject') || msg.includes('invalid recipient') || /^[45]\d{2}\b/.test(msg)) {
+    return 'smtp_reject';
+  }
+  if (msg.includes('template') || msg.includes('render') || msg.includes('missing key')) {
+    return 'template_error';
+  }
+  return 'unknown';
+}
+
 // ── Maturity-reminder counters ────────────────────────────────────────────────
 
 /**
@@ -305,6 +347,89 @@ const webhookReplayTotal = new client.Counter({
   labelNames: ['outcome'],
   registers: [],
 });
+
+/**
+ * Counter: Legal hold state processing errors.
+ * @type {import('prom-client').Counter}
+ */
+const legalHoldProcessingErrorsTotal = new client.Counter({
+  name: 'legal_hold_processing_errors_total',
+  help: 'Total number of processing errors encountered during legal hold evaluations',
+  labelNames: ['reason'],
+  registers: [],
+});
+
+/**
+ * Counter: Legal hold blocks processed.
+ * @type {import('prom-client').Counter}
+ */
+const legalHoldBlocksTotal = new client.Counter({
+  name: 'legal_hold_blocks_processed_total',
+  help: 'Total number of blocks evaluated with valid legal hold statuses',
+  labelNames: ['status'],
+  registers: [],
+});
+
+/**
+ * Counter: Redis fallback fail-open actions.
+ * @type {import('prom-client').Counter}
+ */
+const redisCacheFailOpenTotal = new client.Counter({
+  name: 'redis_cache_fail_open_total',
+  help: 'Total number of times redis queries failed and fell back to db/fail-open gracefully',
+  registers: [],
+});
+
+/**
+ * Counter: Cache store errors.
+ * @type {import('prom-client').Counter}
+ */
+const cacheStoreErrorsTotal = new client.Counter({
+  name: 'cache_store_errors_total',
+  help: 'Total number of errors encountered during cache operations',
+  labelNames: ['operation', 'error_type'],
+  registers: [],
+});
+
+/**
+ * Counter: Escrow creation request preflight rejections.
+ * @type {import('prom-client').Counter}
+ */
+const escrowPreflightRejectedTotal = new client.Counter({
+  name: 'escrow_preflight_rejected_total',
+  help: 'Total number of escrow creation requests rejected during preflight validation',
+  labelNames: ['reason'],
+  registers: [],
+});
+
+/**
+ * Counter: Body size limit rejections.
+ * Incremented when a request payload exceeds defined size limits.
+ * @type {import('prom-client').Counter}
+ */
+const bodySizeLimitRejectionsTotal = new client.Counter({
+  name: 'body_size_limit_rejections_total',
+  help: 'Total number of request payloads rejected for exceeding size limits',
+  labelNames: ['limit_type'],
+  registers: [],
+});
+
+/**
+ * Increment the count of blocks processed where the legal hold state is unknown.
+ * @returns {void}
+ */
+function incrementLegalHoldUnknownBlocks() {
+  legalHoldProcessingErrorsTotal.inc({ reason: 'unknown_hold_state' });
+}
+
+/**
+ * Increment the count of blocks processed with a valid legal hold status.
+ * @param {string} status - Bounded status value.
+ * @returns {void}
+ */
+function incrementLegalHoldBlocks(status) {
+  legalHoldBlocksTotal.inc({ status });
+}
 
 /**
  * Resets all metrics state for test isolation.
@@ -348,6 +473,12 @@ function safeEqual(a, b) {
 registry.registerMetric(maturityReminderDeliveryAttemptsTotal);
 registry.registerMetric(maturityReminderDeadLetterTotal);
 registry.registerMetric(webhookReplayTotal);
+registry.registerMetric(legalHoldProcessingErrorsTotal);
+registry.registerMetric(legalHoldBlocksTotal);
+registry.registerMetric(redisCacheFailOpenTotal);
+registry.registerMetric(cacheStoreErrorsTotal);
+registry.registerMetric(escrowPreflightRejectedTotal);
+registry.registerMetric(bodySizeLimitRejectionsTotal);
 
 /**
  * Set of loopback IP addresses that are allowed when no bearer token is
@@ -528,41 +659,7 @@ const escrowReconciliationDriftAlertsTotal = new client.Counter({
   registers: [registry],
 });
 
-/**
- * Counter: Maturity reminder email delivery attempts.
- * Incremented for each attempt to send a maturity reminder email (including retries).
- * @type {import('prom-client').Counter}
- */
-const maturityReminderDeliveryAttemptsTotal = new client.Counter({
-  name: 'maturity_reminder_delivery_attempts_total',
-  help: 'Total number of maturity reminder email delivery attempts (each retry counts)',
-  labelNames: ['job_type'],
-  registers: [registry],
-});
 
-/**
- * Counter: Successful maturity reminder email deliveries.
- * Incremented when a maturity reminder email is sent successfully.
- * @type {import('prom-client').Counter}
- */
-const maturityReminderDeliverySuccessTotal = new client.Counter({
-  name: 'maturity_reminder_delivery_success_total',
-  help: 'Total number of maturity reminder emails delivered successfully',
-  labelNames: ['job_type'],
-  registers: [registry],
-});
-
-/**
- * Counter: Dead-lettered maturity reminder emails.
- * Incremented when a maturity reminder fails permanently (permanent SMTP error or max retries exceeded).
- * @type {import('prom-client').Counter}
- */
-const maturityReminderDeadLetterTotal = new client.Counter({
-  name: 'maturity_reminder_dead_letter_total',
-  help: 'Total number of maturity reminder emails dead-lettered due to permanent failures or retry exhaustion',
-  labelNames: ['job_type', 'reason'],
-  registers: [registry],
-});
 
 /**
  * Counter: Footprint cache hits.
@@ -646,4 +743,27 @@ module.exports = {
   refreshMetrics,
   resetMetricsForTests,
   contractWasmVersionMismatchAlertsTotal,
+  readinessGauge,
+  escrowIndexerEventsProcessedTotal,
+  escrowIndexerEventsSkippedTotal,
+  escrowIndexerCycleFailuresTotal,
+  escrowIndexerLastCursorAdvanceTimestampSeconds,
+  maturityReminderDeliveryAttemptsTotal,
+  maturityReminderDeadLetterTotal,
+  normalizeReminderReason,
+  normalizeJobType,
+  escrowReconciliationMismatches,
+  escrowReconciliationMismatchedInvoicesGauge,
+  escrowReconciliationDriftMagnitudeGauge,
+  escrowReconciliationDriftAlertsTotal,
+  incrementLegalHoldUnknownBlocks,
+  incrementLegalHoldBlocks,
+  footprintCacheHitsTotal,
+  footprintCacheMissesTotal,
+  footprintCacheEvictionsTotal,
+  redisCacheFailOpenTotal,
+  cacheStoreErrorsTotal,
+  escrowPreflightRejectedTotal,
+  bodySizeLimitRejectionsTotal,
+  webhookReplayTotal,
 };
